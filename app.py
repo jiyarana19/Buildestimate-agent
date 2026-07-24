@@ -58,19 +58,34 @@ HISTORY_FILE = Path(__file__).parent / "data" / "history.json"
 HISTORY_FILE.parent.mkdir(exist_ok=True)
 
 # ---------------------------------------------------------------- cost model
-# ROM (Rough Order of Magnitude) estimating: a base $/sqft rate times total
+# ROM (Rough Order of Magnitude) estimating: a base rate/sqft times total
 # area, then split across categories by typical industry percentage
 # allocation. This is the correct, honest method when you don't have a full
 # quantity takeoff (AACE Class 5 estimate, ±30-50% accuracy) — which is
 # exactly the situation with photo/description-based input. Ranges are
 # national ballpark figures, not live regional pricing.
+#
+# NOTE ON CURRENCY: India's per-sqft construction cost is NOT simply the US
+# rate converted at the exchange rate — labor and material economics are
+# structurally different. INR rates below are grounded in current market
+# reporting (2026); commercial/industrial INR figures are broader estimates
+# since public per-sqft data is sparser for those categories in India — this
+# is disclosed in the UI.
 
-BASE_RATES_PER_SQFT = {
+BASE_RATES_PER_SQFT_USD = {
     "Residential remodel": (100, 250),
     "Residential new construction": (150, 400),
     "Commercial — standard": (100, 250),
     "Commercial — specialty/high-finish": (250, 450),
     "Light industrial / warehouse": (80, 180),
+}
+
+BASE_RATES_PER_SQFT_INR = {
+    "Residential remodel": (800, 2000),
+    "Residential new construction": (1500, 3200),
+    "Commercial — standard": (1800, 3500),
+    "Commercial — specialty/high-finish": (3200, 6000),
+    "Light industrial / warehouse": (1000, 2000),
 }
 
 CATEGORY_SPLIT = {
@@ -86,17 +101,43 @@ CATEGORY_SPLIT = {
 GENERAL_CONDITIONS_RANGE = (0.05, 0.10)   # site overhead, temp facilities, etc.
 CONTINGENCY_RANGE = (0.10, 0.20)          # buffer for unknowns
 
-# Regional cost-of-construction tiers. These are rough, general-knowledge
+# Regional cost-of-construction tiers, per currency. Rough, general-knowledge
 # groupings (not a licensed regional cost index like RSMeans) used to nudge
-# the national base rate toward a given location. Always disclosed as an
+# the base rate toward a given location. Always disclosed as an
 # approximation in the UI and PDF export.
-REGION_TIERS = {
+REGION_TIERS_USD = {
     "Very high cost metro (e.g. New York, San Francisco, Honolulu, Boston core)": 1.35,
     "High cost metro (e.g. Los Angeles, Seattle, Washington DC, Chicago)": 1.15,
     "Average cost (typical US metro/suburban area)": 1.00,
     "Lower cost (rural area or lower cost-of-living region)": 0.85,
 }
-DEFAULT_REGION_TIER = "Average cost (typical US metro/suburban area)"
+REGION_TIERS_INR = {
+    "Metro (Mumbai, Delhi NCR, Bengaluru, Hyderabad, Chennai)": 1.30,
+    "Tier-1 city (Pune, Ahmedabad, Kolkata, and similar)": 1.10,
+    "Average (typical Indian city/town)": 1.00,
+    "Tier-2/3 city or rural area": 0.80,
+}
+
+CURRENCIES = {
+    "INR": {
+        "symbol": "₹",
+        "label": "INR (₹)",
+        "base_rates": BASE_RATES_PER_SQFT_INR,
+        "region_tiers": REGION_TIERS_INR,
+        "default_region_tier": "Average (typical Indian city/town)",
+        "grouping": "indian",
+    },
+    "USD": {
+        "symbol": "$",
+        "label": "USD ($)",
+        "base_rates": BASE_RATES_PER_SQFT_USD,
+        "region_tiers": REGION_TIERS_USD,
+        "default_region_tier": "Average cost (typical US metro/suburban area)",
+        "grouping": "western",
+    },
+}
+DEFAULT_CURRENCY = "INR"
+PROJECT_TYPES = list(BASE_RATES_PER_SQFT_USD.keys())  # identical keys across currencies
 
 # Caps on how much a single category's range can move from condition-driven
 # risk adjustments, so one aggressive AI call can't produce an absurd number.
@@ -205,47 +246,81 @@ def analyze_project(description: str, images: list, pdf_text: str) -> dict:
     except json.JSONDecodeError as e:
         raise RuntimeError("Could not parse project analysis. Try adding more detail to the description.") from e
 
-    if data.get("project_type") not in BASE_RATES_PER_SQFT:
+    if data.get("project_type") not in PROJECT_TYPES:
         data["project_type"] = "Residential remodel"
     return data
 
 
 # -------------------------------------------------- risk & region assessment
 
-def assess_risk_and_region(conditions: list, location: str) -> dict:
-    """One Gemini call that turns noted site conditions into quantitative,
-    per-category cost adjustments, and classifies the given location into a
-    regional cost tier. This is what makes 'excavation is hard to estimate'
-    actually move the numbers, instead of only being mentioned in prose."""
+RISK_TYPES = {
+    "site_condition": "Site condition",
+    "labor_market": "Labor market",
+    "material_price": "Material price",
+}
+
+
+def assess_risk_and_region(conditions: list, location: str, scope_summary: str, project_type: str, currency: str = DEFAULT_CURRENCY) -> dict:
+    """One Gemini call that turns noted site conditions, labor-market context,
+    and material price volatility into quantitative, per-category cost
+    adjustments — plus classifies the location into a regional cost tier.
+    This is what makes things like 'excavation is hard to estimate' actually
+    move the numbers, instead of only being mentioned in prose. Labor and
+    material risk are drawn from the model's general knowledge of typical
+    patterns, not a live commodity index or job-market feed — always
+    disclosed as such in the UI."""
+    currency_cfg = CURRENCIES[currency]
+    region_tiers = currency_cfg["region_tiers"]
+    default_region_tier = currency_cfg["default_region_tier"]
     category_names = list(CATEGORY_SPLIT.keys())
     payload = {
         "conditions": conditions,
         "location": location or None,
+        "scope_summary": scope_summary or None,
+        "project_type": project_type,
         "category_names": category_names,
-        "region_tier_options": list(REGION_TIERS.keys()),
+        "region_tier_options": list(region_tiers.keys()),
     }
     system = (
         "You support a construction cost estimator. You will get noted site conditions, an optional "
-        "location, the list of valid cost category names, and the list of valid region tier labels.\n\n"
-        "TASK 1 — condition impacts: for each condition that would plausibly shift a SPECIFIC category's "
-        "cost range, output one object with:\n"
-        '  "condition": the condition text (verbatim)\n'
+        "location, a scope summary, the project type, the list of valid cost category names, and the "
+        "list of valid region tier labels.\n\n"
+        "Produce cost adjustments from THREE distinct sources — tag each with its risk_type:\n\n"
+        '1. risk_type "site_condition" — for each noted condition that would plausibly shift a SPECIFIC '
+        "category's cost range (e.g. sloped/rocky terrain raising Site Work & Excavation, existing "
+        "structure needing demolition raising Site Work & Excavation or Framing & Structure).\n\n"
+        '2. risk_type "labor_market" — based on the location and project type, is there a plausible '
+        "skilled-labor scarcity or high-demand/competition risk that would affect labor-intensive "
+        "categories (typically Framing & Structure and/or Mechanical, Electrical & Plumbing)? Consider: "
+        "remote/rural locations often have scarce skilled trades (raises cost/risk); dense metro areas "
+        "with high construction demand often have competitive labor pricing and scheduling risk; average "
+        "areas with normal labor supply need no adjustment — only output an object if there's a genuine "
+        "signal, don't force one.\n\n"
+        '3. risk_type "material_price" — based on the project type and scope summary, do any materials '
+        "implied by the project (steel, lumber/timber, copper wiring, cement/concrete, imported fixtures, "
+        "glazing) fall into categories known for price volatility? If so flag the most-affected category "
+        "(e.g. steel/lumber-heavy framing -> Framing & Structure, copper-heavy electrical -> Mechanical, "
+        "Electrical & Plumbing, imported finishes -> Interior Finishes). Skip this if the scope gives no "
+        "signal about materials used.\n\n"
+        "For every adjustment object, output:\n"
+        '  "risk_type": one of "site_condition", "labor_market", "material_price"\n'
+        '  "condition": short label for what triggered this (verbatim condition text for site_condition; '
+        "a short phrase you write for labor_market/material_price, e.g. \"Remote rural location — skilled "
+        'trade scarcity\" or \"Steel-frame structure — price volatility\")\n'
         '  "category": exactly one of category_names — the single category most directly affected\n'
-        '  "adjustment_pct": a number from -25 to 75. Positive = this condition could push that '
-        "category's cost above the base range (e.g. sloped/rocky terrain raising Site Work & Excavation). "
-        "Negative = this condition plausibly lowers cost/risk for that category (e.g. flat, easy-access, "
-        "already-cleared site). Use 0 and omit the object if a condition has no clear category-specific "
-        "cost impact — do not force a mapping.\n"
-        '  "rationale": one concrete sentence, e.g. "Sloped terrain noted in photos increases excavation '
-        'volume and equipment access difficulty."\n\n'
-        "TASK 2 — region tier: given the location (if provided), pick exactly one string from "
+        '  "adjustment_pct": a number from -25 to 75. Positive = pushes that category above the base '
+        "range. Negative = plausibly lowers cost/risk (e.g. flat easy-access site, abundant local labor, "
+        "locally-sourced commodity materials). Omit entirely if there's no clear, specific impact — do "
+        "not force a mapping just to fill a category.\n"
+        '  "rationale": one concrete, plain-language sentence explaining the real-world reasoning.\n\n'
+        "Then separately: given the location (if provided), pick exactly one string from "
         'region_tier_options that best fits it, plus a one-sentence "region_note" explaining the pick in '
         "plain terms. If no location was given, or you cannot confidently place it, use "
-        f'"{DEFAULT_REGION_TIER}" and say so in region_note.\n\n'
+        f'"{default_region_tier}" and say so in region_note.\n\n'
         'Respond with ONLY a raw JSON object, no markdown, no prose: {"adjustments": [...], '
         '"region_tier": "...", "region_note": "..."}'
     )
-    text = call_gemini(system, [{"text": json.dumps(payload, default=str)}], max_tokens=800, model=MODEL_FAST)
+    text = call_gemini(system, [{"text": json.dumps(payload, default=str)}], max_tokens=900, model=MODEL_FAST)
     try:
         data = json.loads(clean_json_text(text))
     except json.JSONDecodeError:
@@ -262,31 +337,33 @@ def assess_risk_and_region(conditions: list, location: str) -> dict:
         pct = max(MIN_CATEGORY_ADJUSTMENT_PCT, min(MAX_CATEGORY_ADJUSTMENT_PCT, pct))
         if pct == 0:
             continue
+        risk_type = a.get("risk_type") if a.get("risk_type") in RISK_TYPES else "site_condition"
         adjustments.append({
             "condition": a.get("condition", ""),
             "category": a["category"],
             "adjustment_pct": pct,
             "rationale": a.get("rationale", ""),
+            "risk_type": risk_type,
         })
 
     region_tier = data.get("region_tier") if isinstance(data, dict) else None
-    if region_tier not in REGION_TIERS:
-        region_tier = DEFAULT_REGION_TIER
+    if region_tier not in region_tiers:
+        region_tier = default_region_tier
     region_note = (data.get("region_note") if isinstance(data, dict) else "") or "No location provided — using the national average."
 
     return {
         "adjustments": adjustments,
         "region_tier": region_tier,
-        "region_multiplier": REGION_TIERS[region_tier],
+        "region_multiplier": region_tiers[region_tier],
         "region_note": region_note,
     }
 
 
 # ---------------------------------------------------------------- step 2: deterministic ROM estimate
 
-def compute_estimate(project_type: str, sqft: float, region_multiplier: float = 1.0, adjustments: list = None) -> dict:
+def compute_estimate(project_type: str, sqft: float, currency: str = DEFAULT_CURRENCY, region_multiplier: float = 1.0, adjustments: list = None) -> dict:
     adjustments = adjustments or []
-    base_rate_low, base_rate_high = BASE_RATES_PER_SQFT[project_type]
+    base_rate_low, base_rate_high = CURRENCIES[currency]["base_rates"][project_type]
     rate_low = base_rate_low * region_multiplier
     rate_high = base_rate_high * region_multiplier
     base_low = sqft * rate_low
@@ -317,7 +394,10 @@ def compute_estimate(project_type: str, sqft: float, region_multiplier: float = 
             "low": round(adj_low, 2),
             "high": round(adj_high, 2),
             "adjustment_pct": round(total_pct, 1),
-            "adjustment_reasons": [a["rationale"] for a in cat_adjustments if a.get("rationale")],
+            "adjustment_reasons": [
+                {"text": a["rationale"], "risk_type": a.get("risk_type", "site_condition")}
+                for a in cat_adjustments if a.get("rationale")
+            ],
         })
 
     subtotal_low = sum(c["low"] for c in categories)
@@ -333,6 +413,7 @@ def compute_estimate(project_type: str, sqft: float, region_multiplier: float = 
     return {
         "project_type": project_type,
         "sqft": sqft,
+        "currency": currency,
         "region_multiplier": region_multiplier,
         "base_rate_low": base_rate_low,
         "base_rate_high": base_rate_high,
@@ -372,17 +453,19 @@ def generate_agent_assessment(analysis: dict, estimate: dict, region_note: str =
     system = (
         "You are a construction estimating agent reviewing a completed ROM (Rough Order of Magnitude) "
         "cost estimate — not raw data, the finished breakdown. The numbers already reflect quantitative "
-        "risk adjustments (see already_applied_adjustments) and a regional cost multiplier — do not "
-        "invent new percentage shifts or contradict those. Your job: explain, in plain language, what "
-        "was already adjusted and why it matters, then flag anything in notable_conditions or "
+        "risk adjustments (see already_applied_adjustments — each reason is tagged with a risk_type of "
+        "site_condition, labor_market, or material_price) and a regional cost multiplier — do not invent "
+        "new percentage shifts or contradict those. Your job: explain, in plain language, what was "
+        "already adjusted and why it matters, grouping by risk type where it reads naturally (site "
+        "conditions vs. labor market vs. material pricing), then flag anything in notable_conditions or "
         "missing_info that did NOT get a quantitative adjustment but is still worth a human's attention "
         "(e.g. it's genuinely unknowable from a photo and needs a site visit). Reference the actual "
         "category names given, not generic advice. Write: one sentence on overall confidence in this "
         "estimate, then the specific adjustments already applied and their real-world reasoning, then "
         "any additional unquantified risks, then one sentence on the single piece of missing information "
         "that would most improve accuracy. End with one line noting this is a rough order-of-magnitude "
-        "estimate for early planning, not a bid or contract price. Plain text only, no markdown headers, "
-        "no JSON."
+        "estimate for early planning, not a bid or contract price, and that labor/material risk reflects "
+        "general typical patterns, not live market data. Plain text only, no markdown headers, no JSON."
     )
     return call_gemini(system, [{"text": json.dumps(payload, default=str)}], max_tokens=700, model=MODEL_SMART)
 
@@ -409,6 +492,7 @@ def add_to_history(label: str, estimate: dict):
         "created_at": datetime.now().isoformat(),
         "project_type": estimate["project_type"],
         "sqft": float(estimate["sqft"]),
+        "currency": estimate.get("currency", DEFAULT_CURRENCY),
         "total_low": float(estimate["total_low"]),
         "total_high": float(estimate["total_high"]),
     }
@@ -419,16 +503,51 @@ def add_to_history(label: str, estimate: dict):
 
 # ---------------------------------------------------------------- UI helpers
 
-def money(n) -> str:
+def _format_indian_grouping(n: int) -> str:
+    """Format an integer with Indian digit grouping (lakh/crore style):
+    last 3 digits, then groups of 2 — e.g. 1234567 -> 12,34,567."""
+    negative = n < 0
+    n = abs(n)
+    s = str(n)
+    if len(s) <= 3:
+        formatted = s
+    else:
+        last3 = s[-3:]
+        rest = s[:-3]
+        parts = []
+        while len(rest) > 2:
+            parts.insert(0, rest[-2:])
+            rest = rest[:-2]
+        if rest:
+            parts.insert(0, rest)
+        formatted = ",".join(parts) + "," + last3
+    return ("-" if negative else "") + formatted
+
+
+def money(n, currency: str = DEFAULT_CURRENCY) -> str:
     try:
         n = float(n)
     except (TypeError, ValueError):
         n = 0.0
-    return f"${n:,.0f}"
+    cfg = CURRENCIES.get(currency, CURRENCIES[DEFAULT_CURRENCY])
+    if cfg["grouping"] == "indian":
+        return f"{cfg['symbol']}{_format_indian_grouping(round(n))}"
+    return f"{cfg['symbol']}{n:,.0f}"
 
 
-def money_range(low, high) -> str:
-    return f"{money(low)} – {money(high)}"
+def money_range(low, high, currency: str = DEFAULT_CURRENCY) -> str:
+    return f"{money(low, currency)} – {money(high, currency)}"
+
+
+def _pdf_money(n, currency: str = DEFAULT_CURRENCY) -> str:
+    """PDF export uses fpdf2's core Helvetica font, which is Latin-1 only and
+    can't render ₹. Use 'Rs.' in the PDF specifically; the live app UI still
+    shows the proper ₹ symbol since browsers render Unicode fine."""
+    return money(n, currency).replace("₹", "Rs. ")
+
+
+def _pdf_money_range(low, high, currency: str = DEFAULT_CURRENCY) -> str:
+    return f"{_pdf_money(low, currency)} - {_pdf_money(high, currency)}"
 
 
 def _pdf_safe(text: str) -> str:
@@ -471,31 +590,32 @@ def generate_pdf_report(label: str, analysis: dict, estimate: dict, assessment: 
         f"Region: {location}\n\n"
         f"{analysis.get('scope_summary', '')}"
     )
+    pdf.set_x(pdf.l_margin)
     pdf.multi_cell(0, 5.2, _pdf_safe(summary_lines))
     pdf.ln(2)
 
     pdf.set_font("Helvetica", "B", 14)
     pdf.set_text_color(217, 123, 41)
-    pdf.cell(0, 9, _pdf_safe(f"Total estimate: {money_range(estimate['total_low'], estimate['total_high'])}"), ln=1)
+    pdf.cell(0, 9, _pdf_safe(f"Total estimate: {_pdf_money_range(estimate['total_low'], estimate['total_high'], estimate['currency'])}"), ln=1)
     pdf.set_text_color(0, 0, 0)
     pdf.ln(2)
 
     pdf.set_font("Helvetica", "B", 12)
     pdf.cell(0, 8, "Category breakdown", ln=1)
-    pdf.set_font("Helvetica", "B", 9)
-    col_widths = (75, 45, 45, 25)
+    pdf.set_font("Helvetica", "B", 8)
+    col_widths = (60, 55, 55, 20)
     headers = ("Category", "Base range", "Adjusted range", "Risk")
     for w, h in zip(col_widths, headers):
         pdf.cell(w, 7, h, border=1)
     pdf.ln()
-    pdf.set_font("Helvetica", "", 9)
+    pdf.set_font("Helvetica", "", 8)
     for c in estimate["categories"]:
         risk_txt = (f"+{c['adjustment_pct']:.0f}%" if c["adjustment_pct"] > 0
                     else f"{c['adjustment_pct']:.0f}%" if c["adjustment_pct"] < 0 else "-")
         row = (
             c["category"],
-            money_range(c["base_low"], c["base_high"]),
-            money_range(c["low"], c["high"]),
+            _pdf_money_range(c["base_low"], c["base_high"], estimate["currency"]),
+            _pdf_money_range(c["low"], c["high"], estimate["currency"]),
             risk_txt,
         )
         for w, val in zip(col_widths, row):
@@ -514,31 +634,35 @@ def generate_pdf_report(label: str, analysis: dict, estimate: dict, assessment: 
             pdf.cell(0, 6, _pdf_safe(f"{c['category']} ({sign}{c['adjustment_pct']:.0f}%)"), ln=1)
             pdf.set_font("Helvetica", "", 9)
             for reason in c["adjustment_reasons"]:
-                pdf.multi_cell(0, 5, _pdf_safe(f"- {reason}"))
+                label = RISK_TYPES.get(reason.get("risk_type", "site_condition"), "Site condition")
+                pdf.set_x(pdf.l_margin)
+                pdf.multi_cell(0, 5, _pdf_safe(f"- [{label}] {reason['text']}"))
         pdf.ln(2)
 
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(0, 7, "Add-ons", ln=1)
     pdf.set_font("Helvetica", "", 9)
-    pdf.cell(0, 5.5, _pdf_safe(f"General conditions: {money_range(estimate['general_conditions_low'], estimate['general_conditions_high'])}"), ln=1)
-    pdf.cell(0, 5.5, _pdf_safe(f"Contingency: {money_range(estimate['contingency_low'], estimate['contingency_high'])}"), ln=1)
+    pdf.cell(0, 5.5, _pdf_safe(f"General conditions: {_pdf_money_range(estimate['general_conditions_low'], estimate['general_conditions_high'], estimate['currency'])}"), ln=1)
+    pdf.cell(0, 5.5, _pdf_safe(f"Contingency: {_pdf_money_range(estimate['contingency_low'], estimate['contingency_high'], estimate['currency'])}"), ln=1)
     pdf.ln(3)
 
     if assessment:
         pdf.set_font("Helvetica", "B", 11)
         pdf.cell(0, 7, "Agent risk assessment", ln=1)
         pdf.set_font("Helvetica", "", 9)
+        pdf.set_x(pdf.l_margin)
         pdf.multi_cell(0, 5, _pdf_safe(assessment))
         pdf.ln(3)
 
     pdf.set_font("Helvetica", "I", 8)
     pdf.set_text_color(120, 120, 120)
+    pdf.set_x(pdf.l_margin)
     pdf.multi_cell(0, 4.5, _pdf_safe(
         "This is a rough order-of-magnitude (ROM) estimate for early planning purposes only - "
-        "typical accuracy is +/-30 to 50%. It is not a bid, quote, or contract price. Regional "
-        "pricing is a general approximation based on the model's own knowledge, not a licensed "
-        "cost index such as RSMeans. Verify all figures with a licensed estimator before relying "
-        "on them for budgeting or contracts."
+        "typical accuracy is +/-30 to 50%. It is not a bid, quote, or contract price. Base rates "
+        "and regional pricing are general approximations based on the model's own knowledge, not "
+        "a licensed regional cost index. Verify all figures with a licensed estimator before "
+        "relying on them for budgeting or contracts."
     ))
 
     return bytes(pdf.output())
@@ -556,6 +680,13 @@ tab_new, tab_history = st.tabs(["New Estimate", "History"])
 
 with tab_new:
     st.subheader("1. Describe the project")
+    currency = st.selectbox(
+        "Currency",
+        options=list(CURRENCIES.keys()),
+        index=list(CURRENCIES.keys()).index(DEFAULT_CURRENCY),
+        format_func=lambda c: CURRENCIES[c]["label"],
+        help="Rates are set separately per currency — not a live exchange-rate conversion.",
+    )
     description = st.text_area(
         "Project description",
         height=120,
@@ -563,7 +694,7 @@ with tab_new:
     )
     location = st.text_input(
         "Project location (optional)",
-        placeholder="e.g. Austin, TX — used only for a rough regional cost adjustment",
+        placeholder="e.g. Pune, Maharashtra — used only for a rough regional cost adjustment",
     )
     col1, col2 = st.columns(2)
     with col1:
@@ -581,6 +712,7 @@ with tab_new:
                     analysis = analyze_project(description, images or [], pdf_text)
                     st.session_state["analysis"] = analysis
                     st.session_state["location"] = location
+                    st.session_state["currency"] = currency
                     st.session_state.pop("estimate", None)
                     st.session_state.pop("agent_assessment", None)
                     st.session_state.pop("risk_region", None)
@@ -589,15 +721,16 @@ with tab_new:
 
     if "analysis" in st.session_state:
         analysis = st.session_state["analysis"]
+        active_currency = st.session_state.get("currency", DEFAULT_CURRENCY)
         st.subheader("2. Confirm project details")
-        st.caption("The AI's best guess — correct anything before generating the estimate.")
+        st.caption(f"The AI's best guess — correct anything before generating the estimate. Currency: {CURRENCIES[active_currency]['label']}.")
 
         c1, c2 = st.columns(2)
         with c1:
             project_type = st.selectbox(
                 "Project type",
-                options=list(BASE_RATES_PER_SQFT.keys()),
-                index=list(BASE_RATES_PER_SQFT.keys()).index(analysis.get("project_type", "Residential remodel")),
+                options=PROJECT_TYPES,
+                index=PROJECT_TYPES.index(analysis.get("project_type", "Residential remodel")),
             )
         with c2:
             default_sqft = analysis.get("estimated_sqft") or 1000
@@ -613,11 +746,14 @@ with tab_new:
         label = st.text_input("Label this estimate", value=datetime.now().strftime("%B %Y"))
 
         if st.button("Generate cost estimate", type="primary"):
-            with st.spinner("Assessing site risk and regional pricing…"):
+            with st.spinner("Assessing site risk, labor market, material pricing, and regional pricing…"):
                 try:
                     risk_region = assess_risk_and_region(
                         analysis.get("notable_conditions", []),
                         st.session_state.get("location", ""),
+                        analysis.get("scope_summary", ""),
+                        project_type,
+                        active_currency,
                     )
                 except Exception as e:  # noqa: BLE001
                     st.error(str(e))
@@ -628,6 +764,7 @@ with tab_new:
                     try:
                         estimate = compute_estimate(
                             project_type, float(sqft),
+                            currency=active_currency,
                             region_multiplier=risk_region["region_multiplier"],
                             adjustments=risk_region["adjustments"],
                         )
@@ -648,18 +785,18 @@ with tab_new:
         c1, c2, c3 = st.columns(3)
         c1.metric("Project type", est["project_type"])
         c2.metric("Square footage", f"{est['sqft']:,.0f} sq ft")
-        c3.metric("Total estimate", money_range(est["total_low"], est["total_high"]))
+        c3.metric("Total estimate", money_range(est["total_low"], est["total_high"], est["currency"]))
 
         if risk_region:
             mult = risk_region["region_multiplier"]
-            mult_label = f"{mult:.2f}×" + (" (national average)" if mult == 1.0 else "")
+            mult_label = f"{mult:.2f}×" + (" (average)" if mult == 1.0 else "")
             st.caption(f"📍 Regional adjustment: **{risk_region['region_tier']}** — {mult_label}. {risk_region['region_note']}")
 
         st.markdown("#### Category breakdown")
-        st.caption("Base range = national rate × sqft split. Adjusted range = base, shifted for the site conditions noted in step 2.")
+        st.caption("Base range = rate × sqft split. Adjusted range = base, shifted for site conditions, labor market signals, and material price risk — see 'why adjusted' below. Labor/material risk reflects general typical patterns, not a live commodity index or job-market feed.")
         cat_df = pd.DataFrame(est["categories"])
-        cat_df["base_range"] = cat_df.apply(lambda r: money_range(r["base_low"], r["base_high"]), axis=1)
-        cat_df["adjusted_range"] = cat_df.apply(lambda r: money_range(r["low"], r["high"]), axis=1)
+        cat_df["base_range"] = cat_df.apply(lambda r: money_range(r["base_low"], r["base_high"], est["currency"]), axis=1)
+        cat_df["adjusted_range"] = cat_df.apply(lambda r: money_range(r["low"], r["high"], est["currency"]), axis=1)
         cat_df["risk"] = cat_df["adjustment_pct"].apply(
             lambda p: (f"+{p:.0f}%" if p > 0 else f"{p:.0f}%") if p else "—"
         )
@@ -679,11 +816,12 @@ with tab_new:
                     sign = "+" if c["adjustment_pct"] > 0 else ""
                     st.markdown(f"**{c['category']}** ({sign}{c['adjustment_pct']:.0f}%)")
                     for reason in c["adjustment_reasons"]:
-                        st.markdown(f"- {reason}")
+                        icon = {"site_condition": "🏗️", "labor_market": "👷", "material_price": "📦"}.get(reason.get("risk_type", "site_condition"), "🏗️")
+                        st.markdown(f"- {icon} *{RISK_TYPES.get(reason.get('risk_type','site_condition'), 'Site condition')}:* {reason['text']}")
 
         st.markdown("#### Add-ons")
-        st.markdown(f"- **General conditions:** {money_range(est['general_conditions_low'], est['general_conditions_high'])}")
-        st.markdown(f"- **Contingency:** {money_range(est['contingency_low'], est['contingency_high'])}")
+        st.markdown(f"- **General conditions:** {money_range(est['general_conditions_low'], est['general_conditions_high'], est['currency'])}")
+        st.markdown(f"- **Contingency:** {money_range(est['contingency_low'], est['contingency_high'], est['currency'])}")
 
         if "agent_assessment" in st.session_state:
             st.subheader("🤖 Agent's risk assessment")
@@ -720,8 +858,8 @@ with tab_history:
                 cols = st.columns([2, 1, 1, 1])
                 cols[0].markdown(f"**{rec['label']}**  \n{rec['created_at'][:10]} · {rec['project_type']}")
                 cols[1].metric("Sq ft", f"{rec['sqft']:,.0f}")
-                cols[2].metric("Low", money(rec["total_low"]))
-                cols[3].metric("High", money(rec["total_high"]))
+                cols[2].metric("Low", money(rec["total_low"], rec.get("currency", DEFAULT_CURRENCY)))
+                cols[3].metric("High", money(rec["total_high"], rec.get("currency", DEFAULT_CURRENCY)))
         if st.button("Clear all history"):
             save_history([])
             st.rerun()
