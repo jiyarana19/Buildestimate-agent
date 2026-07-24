@@ -52,9 +52,25 @@ streamlit run app.py
    `app.py`.
 3. Advanced settings → Secrets → paste `GEMINI_API_KEY = "..."` → Deploy.
 
-## Cost model — the actual numbers used
+## Currency & regional pricing
 
-Base rates (national ballpark, $ per sq ft):
+Defaults to **INR (₹)**, with USD available from the same dropdown. This is
+**not** a live exchange-rate conversion — Indian construction economics
+(labor, material sourcing, code requirements) are structurally different
+from US rates, so each currency has its own base-rate table:
+
+INR base rates (₹ per sq ft) — grounded in 2026 Indian market reporting;
+commercial/industrial figures are broader estimates since public per-sq-ft
+data is sparser for those categories in India:
+| Project type | Low | High |
+|---|---|---|
+| Residential remodel | ₹800 | ₹2,000 |
+| Residential new construction | ₹1,500 | ₹3,200 |
+| Commercial — standard | ₹1,800 | ₹3,500 |
+| Commercial — specialty/high-finish | ₹3,200 | ₹6,000 |
+| Light industrial / warehouse | ₹1,000 | ₹2,000 |
+
+USD base rates (national ballpark, $ per sq ft):
 | Project type | Low | High |
 |---|---|---|
 | Residential remodel | $100 | $250 |
@@ -63,15 +79,40 @@ Base rates (national ballpark, $ per sq ft):
 | Commercial — specialty/high-finish | $250 | $450 |
 | Light industrial / warehouse | $80 | $180 |
 
+On top of the base rate, an optional location gets classified into a
+regional cost tier (e.g. Metro vs Tier-2/3 for India, coastal-metro vs rural
+for the US) and applied as a multiplier — again a general approximation,
+not a licensed regional cost index.
+
+## Cost model — category split & risk adjustment
+
 Category split (% of base construction cost):
 Site Work & Excavation 8% · Foundation 10% · Framing & Structure 18% ·
 Exterior 15% · MEP 22% · Interior Finishes 18% · Other 9%
+
+Three distinct risk sources are detected and quantitatively applied to
+specific categories — tagged so the UI and PDF can show which is which:
+- **Site condition** — from the description/photos (sloped or rocky
+  terrain, existing demolition needed, restricted access), mapped to the
+  category it actually affects (usually Site Work & Excavation).
+- **Labor market** — from the location and project type/scale (e.g. a
+  remote/rural site implies scarce skilled trades; a high-demand metro
+  implies competitive labor pricing), applied to labor-intensive categories
+  (Framing & Structure, MEP).
+- **Material price** — from the project type and scope summary, when
+  materials implied by the project (steel, lumber, copper, imported
+  fixtures) fall into categories with typical price volatility.
+
+Each shows up as a quantified % shift on the specific category (e.g. Site
+Work & Excavation +30%) rather than just being mentioned in prose — this is
+what the agent's risk review is actually reviewing, and why the numbers and
+the write-up never contradict each other.
 
 Plus general conditions (5-10%) and contingency (10-20%) on top.
 
 ## Known limitations (worth stating upfront if asked)
 
-- Rates are national ballpark figures, not live regional pricing data —
+- Rates are ballpark figures per currency, not live regional pricing data —
   real estimating software pulls from regional cost databases or material
   distributor APIs, which is out of scope for a free-tier demo.
 - This produces a ROM (early planning) estimate, not a bid-ready number.
@@ -79,3 +120,10 @@ Plus general conditions (5-10%) and contingency (10-20%) on top.
   user-confirmed before calculation, never silently trusted.
 - No blueprint/CAD takeoff — this reads photos and text descriptions, not
   scaled architectural drawings.
+- Labor-market and material-price risk are based on the model's general
+  knowledge of typical patterns (e.g. remote areas often have scarce skilled
+  trades, steel/lumber are typically volatile commodities) — not a live
+  job-market feed or commodity price index. Treated as a risk signal to
+  investigate, not a forecast.
+- No third-party API keys required beyond Gemini — there is no Apify or
+  other integration in this project.
